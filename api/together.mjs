@@ -66,26 +66,32 @@ return async function handler(req,res) {
     if (body.action === 'join') {
       if (!CODE.test(body.inviteCode || '')) return res.status(400).json({error:'Invalid invitation'});
       const result = await ref.transaction(room => {
+        // A transaction may start with an empty local cache. Returning null
+        // lets RTDB retry against the server; undefined would abort immediately.
+        if (room === null) return null;
         try { return claimInvitation(room,body.inviteCode,uid); } catch { return; }
       },undefined,false);
-      if (!result.committed) return res.status(403).json({error:'Invalid or expired invitation'});
+      if (!result.committed || result.snapshot.val()?.guestId !== uid) return res.status(403).json({error:'Invalid or expired invitation'});
       return res.status(200).json({joined:true});
     }
     if (body.action === 'leave') {
       const result = await ref.transaction(room => {
+        if (room === null) return null;
         try { return revokeRoom(room,uid); } catch { return; }
       },undefined,false);
-      return result.committed ? res.status(200).json({left:true}) : res.status(403).json({error:'Not authorized'});
+      const revokedRoom = result.snapshot?.val();
+      return result.committed && revokedRoom?.revoked && (revokedRoom.ownerId === uid || revokedRoom.guestId === uid) ? res.status(200).json({left:true}) : res.status(403).json({error:'Not authorized'});
     }
     if (body.action === 'contribute') {
       if (body.consent !== true) return res.status(400).json({error:'Explicit consent required'});
       const tracks=safeTracks(body.tracks);
       const result=await ref.transaction(room => {
+        if (room === null) return null;
         if (!isParticipant(room,uid)) return;
         const which=room.ownerId === uid ? 'owner' : 'guest';
         return {...room, contributions:{...room.contributions,[which]:{consent:true,tracks}}};
       },undefined,false);
-      return result.committed ? res.status(200).json({saved:true}) : res.status(403).json({error:'Not authorized'});
+      return result.committed && isParticipant(result.snapshot?.val(),uid) ? res.status(200).json({saved:true}) : res.status(403).json({error:'Not authorized'});
     }
     if (body.action === 'mix') {
       const room=(await ref.get()).val();
