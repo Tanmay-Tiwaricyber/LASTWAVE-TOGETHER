@@ -60,6 +60,9 @@ return async function handler(req,res) {
     }
     if (!ROOM_ID.test(body.roomId || '')) return res.status(400).json({error:'Invalid request'});
     const ref=db.ref(`lastwaveTogether/rooms/${body.roomId}`);
+    // Prime the RTDB SDK cache. On a cold connection transaction callbacks
+    // may otherwise see null and abort before the server value is loaded.
+    if (body.action === 'join' || body.action === 'leave' || body.action === 'contribute') await ref.get();
     if (body.action === 'join') {
       if (!CODE.test(body.inviteCode || '')) return res.status(400).json({error:'Invalid invitation'});
       const result = await ref.transaction(room => {
