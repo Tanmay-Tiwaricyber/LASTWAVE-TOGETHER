@@ -3,6 +3,7 @@ import { getAuth } from 'firebase-admin/auth';
 import { getDatabase } from 'firebase-admin/database';
 import { randomBytes, createHash } from 'node:crypto';
 import { buildBlend } from '../mix.mjs';
+import { tasteMatch, dailyBlend, validateNote, validAnniversary } from '../together-features.mjs';
 import { createInvitation, claimInvitation, isParticipant, revokeRoom } from '../room.mjs';
 
 // This prototype MUST NOT be deployed to production until rate limiting,
@@ -62,7 +63,7 @@ return async function handler(req,res) {
     const ref=db.ref(`lastwaveTogether/rooms/${body.roomId}`);
     // Prime the RTDB SDK cache. On a cold connection transaction callbacks
     // may otherwise see null and abort before the server value is loaded.
-    if (body.action === 'join' || body.action === 'leave' || body.action === 'contribute') await ref.get();
+    if (['join','leave','contribute','profile','favorite','reaction','note'].includes(body.action)) await ref.get();
     if (body.action === 'join') {
       if (!CODE.test(body.inviteCode || '')) return res.status(400).json({error:'Invalid invitation'});
       const result = await ref.transaction(room => {
@@ -93,6 +94,56 @@ return async function handler(req,res) {
       },undefined,false);
       return result.committed && isParticipant(result.snapshot?.val(),uid) ? res.status(200).json({saved:true}) : res.status(403).json({error:'Not authorized'});
     }
+    if (body.action === 'profile' || body.action === 'favorite' || body.action === 'reaction' || body.action === 'note') {
+      // All participant edits are serialized on the room and bounded in size.
+      const action = body.action;
+      let input;
+      if (action === 'profile') {
+        if (typeof body.name !== 'string' || body.name.trim().length < 1 || body.name.trim().length > 60 ||
+            !['violet','rose','teal'].includes(body.theme) ||
+            (body.anniversary != null && body.anniversary !== '' && !validAnniversary(body.anniversary))) return res.status(400).json({error:'Invalid profile'});
+        input = {name: body.name.trim(), theme: body.theme, anniversary: body.anniversary || null};
+      } else {
+        if (typeof body.trackId !== 'string' || body.trackId.length < 1 || body.trackId.length > 120 || typeof body.source !== 'string' || body.source.length > 40) return res.status(400).json({error:'Invalid track'});
+        const key = createHash('sha256').update(`${body.source}\0${body.trackId}`).digest('hex');
+        if (action === 'favorite' && typeof body.enabled !== 'boolean') return res.status(400).json({error:'Invalid favorite'});
+        if (action === 'reaction' && !['heart','fire','none'].includes(body.reaction)) return res.status(400).json({error:'Invalid reaction'});
+        if (action === 'note') {
+          try { input = validateNote(body.note); } catch { return res.status(400).json({error:'Invalid note'}); }
+        }
+        input = {key, trackId:body.trackId, source:body.source, note:input};
+      }
+      const result=await ref.transaction(room => {
+        if (room === null) return null;
+        if (!isParticipant(room,uid)) return;
+        const side = room.ownerId === uid ? 'owner' : 'guest';
+        const shared = {...room.shared};
+        if (action === 'profile') shared.profile = input;
+        else {
+          // Only tracks explicitly shared to this Blend may be annotated.
+          const candidates=[...(room.contributions?.owner?.tracks || []),...(room.contributions?.guest?.tracks || [])];
+          if (!candidates.some(t=>t.id===input.trackId && t.source===input.source)) return;
+          const entries={...shared.entries};
+          if (!entries[input.key] && Object.keys(entries).length >= 200) return;
+          const entry={...entries[input.key],trackId:input.trackId,source:input.source};
+          if (action==='favorite') entry.favorite=body.enabled;
+          if (action==='reaction') entry.reactions={...entry.reactions,[side]:body.reaction};
+          if (action==='note') entry.notes={...entry.notes,[side]:input.note};
+          entries[input.key]=entry; shared.entries=entries;
+        }
+        // Capped in-app activity; no push delivery and no listening-history log.
+        const event={type:action,by:side,at:Date.now()};
+        const events=Array.isArray(shared.events) ? shared.events.slice(-49) : [];
+        events.push(event); shared.events=events;
+        return {...room,shared};
+      },undefined,false);
+      return result.committed && isParticipant(result.snapshot?.val(),uid) ? res.status(200).json({saved:true}) : res.status(403).json({error:'Not authorized or track unavailable'});
+    }
+    if (body.action === 'shared') {
+      const room=(await ref.get()).val();
+      if (!isParticipant(room,uid)) return res.status(403).json({error:'Not authorized'});
+      return res.status(200).json({shared:room.shared || {}});
+    }
     if (body.action === 'mix') {
       const room=(await ref.get()).val();
       if (!isParticipant(room,uid)) return res.status(403).json({error:'Not authorized'});
@@ -101,7 +152,13 @@ return async function handler(req,res) {
       // RTDB may omit an empty array, so restore it as an empty contribution.
       const a={consent:true,tracks:owner.tracks || []}, b={consent:true,tracks:guest.tracks || []};
       const result=uid===room.ownerId ? buildBlend(a,b) : buildBlend(b,a);
-      return res.status(200).json({ready:true,...result});
+      const first=uid===room.ownerId ? a : b, second=uid===room.ownerId ? b : a;
+      const match=tasteMatch(first.tracks,second.tracks);
+      const date=new Date().toISOString().slice(0,10);
+      const balance=body.balance === undefined ? 50 : body.balance;
+      if (!Number.isInteger(balance) || balance < 0 || balance > 100) return res.status(400).json({error:'Invalid balance'});
+      const daily=dailyBlend(first.tracks,second.tracks,{date,balance});
+      return res.status(200).json({ready:true,...result,match,daily,date});
     }
     return res.status(400).json({error:'Unknown action'});
   } catch (error) {
