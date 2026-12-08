@@ -29,5 +29,5 @@ export function isParticipant(room, uid) {
 export function revokeRoom(room, uid) {
   if (!isParticipant(room, uid)) throw new Error('Not authorized');
   // Remove references to consented contributions at the same time as access.
-  return {...room, revoked: true, inviteHash: null, contributions: null};
+  return {...room, revoked: true, inviteHash: null, contributions: null, shared: null};
 }
